@@ -2,6 +2,8 @@
 
 /* CampusEvac neo-brutalism: warm paper, plum ink, hard shadows, sunset accents. */
 :root {
+  --font-geist-sans: Arial, Helvetica, sans-serif;
+  --font-geist-mono: Consolas, 'Courier New', monospace;
   --ink: #1d1626;
   --ink-soft: #5c5066;
   --paper: #f8f2ea;
@@ -165,7 +167,7 @@ input {
 /* Panels should read as physical slabs floating over the scene rather than flat rectangles
    painted on top of it. Three shadows do that: the hard offset keeps the brutalist language,
    the wide ambient one lifts the panel off the 3D world, and the inset highlight gives the
-   top edge something to catch. The blur stays at 12px on purpose — backdrop-filter over a
+   top edge something to catch. The blur stays at 12px on purpose â€” backdrop-filter over a
    live WebGL canvas is re-evaluated every frame, so widening it would cost real FPS. */
 .hud-panel {
   border: 1px solid rgba(248, 242, 234, 0.16);
