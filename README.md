@@ -1,7 +1,7 @@
 # CampusEvac
 
 A two-player, real-time fire evacuation simulation that runs entirely in the browser.
-Try it: https://main.d3skpx6qxc85hh.amplifyapp.com/
+Try it: https://main.d1gyrekxzd3zly.amplifyapp.com/
 
 ### The problem
 
