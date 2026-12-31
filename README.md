@@ -1,7 +1,9 @@
 # CampusEvac
 
 A two-player, real-time fire evacuation simulation that runs entirely in the browser.
-Try it: https://main.d1gyrekxzd3zly.amplifyapp.com/
+Try it: https://campusevac.vercel.app/
+
+> Live deployment (2026-12-31): frontend on Vercel, realtime rooms/relay on Cloudflare Workers + Durable Objects (`realtime-cloudflare/`, https://campusevac-rt.saiganesh-kota.workers.dev). The AWS AppSync/Amplify architecture described below is the original build, kept as legacy/interview story; the live link above runs the Cloudflare+Vercel version.
 
 ### The problem
 
