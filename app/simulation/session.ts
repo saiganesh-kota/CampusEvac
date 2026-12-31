@@ -138,6 +138,9 @@ export const useSession = create<SessionState>()((set, get) => {
         net.disconnect();
         unsubscribe?.();
         unsubscribe = null;
+        unloadListener?.();
+        unloadListener = null;
+        setProgressPublisher(null);
         set({ status, net: null });
       };
 

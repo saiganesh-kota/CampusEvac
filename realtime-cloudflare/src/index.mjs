@@ -46,6 +46,9 @@ export default {
       let data;
       try { data = await request.json(); } catch { return json(400, { error: "bad-json" }); }
       if (!data?.email || !data?.summary) return json(400, { error: "email+summary required" });
+      if (typeof data.email !== "string" || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(data.email) || data.email.length > 254)
+        return json(400, { error: "bad-email" });
+      if (JSON.stringify(data.summary).length > 20000) return json(413, { error: "summary-too-large" });
       const r = await fetch("https://api.resend.com/emails", {
         method: "POST",
         headers: { authorization: `Bearer ${env.RESEND_API_KEY}`, "content-type": "application/json" },
@@ -101,7 +104,7 @@ export class RoomDO {
     // WebSocket upgrade (hibernation API: idle rooms cost nothing)
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair);
-    server.serializeAttachment({ participantId: null, lastLiveAt: 0 });
+    server.serializeAttachment({ participantId: null, lastLiveAt: 0, code: (url.searchParams.get("code") || "").toUpperCase() });
     this.ctx.acceptWebSocket(server);
     return new Response(null, { status: 101, webSocket: client });
   }
@@ -176,9 +179,10 @@ export class RoomDO {
     switch (frame.type) {
       case "room:join": {
         const code = String(frame.code || "").toUpperCase();
-        const participantId = String(frame.participantId || "");
+        const participantId = String(frame.participantId || "").slice(0, 64);
         const name = String(frame.name || "").slice(0, 16);
-        if (!CODE_RE.test(code) || !participantId) return ack("room:join:ack", { ok: false, reason: "bad-join" });
+        if (!CODE_RE.test(code) || !participantId || (att.code && code !== att.code))
+          return ack("room:join:ack", { ok: false, reason: "bad-join" });
         const existing = [...this.sql.exec(
           "SELECT * FROM members WHERE participant_id=?", participantId)][0];
         const count = [...this.sql.exec("SELECT COUNT(*) AS n FROM members")][0].n;
@@ -199,7 +203,9 @@ export class RoomDO {
 
       case "game:publish": {
         if (!att.participantId) return ack("game:publish:ack", { ok: false, reason: "not-joined" });
-        const { channel, message } = frame;
+        const { channel } = frame;
+        const message = frame.message && typeof frame.message === "object"
+          ? { ...frame.message, from: att.participantId } : frame.message;
         const err = this.validGameMessage(channel, message);
         if (err) return ack("game:publish:ack", { ok: false, reason: err });
         const id = message.id ?? message.key ?? message.idempotencyKey ?? null;
@@ -224,7 +230,7 @@ export class RoomDO {
         if (now - (att.lastLiveAt || 0) < 50) return; // >20/s dropped, stale positions are useless
         if (!frame.state || JSON.stringify(frame.state).length > MAX_MESSAGE_CHARS) return;
         ws.serializeAttachment({ ...att, lastLiveAt: now });
-        this.broadcast(att.participantId, { type: "live:warden", state: frame.state });
+        this.broadcast(att.participantId, { type: "live:warden", state: frame.state, from: att.participantId });
         return;
       }
 

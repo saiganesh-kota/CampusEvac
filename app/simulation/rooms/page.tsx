@@ -29,8 +29,8 @@ export default function RoomsPage() {
   };
 
   const join = () => {
-    const c = code.trim().toUpperCase();
-    if (c.length < 4) {
+    const c = code.trim().toUpperCase().replace(/\s+/g, "");
+    if (!/^[A-Z0-9]{4,8}$/.test(c)) {
       setError("That does not look like a room code.");
       return;
     }

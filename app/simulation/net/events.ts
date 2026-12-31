@@ -162,7 +162,14 @@ export class EventsSocket {
     if (!identity || this.closed) return;
     const ack = await this.request(ws, { type: "room:join", ...identity });
     if (this.closed || this.ws !== ws) return;
-    if (!ack?.ok) {
+    if (!ack) {
+      // No ack at all (timeout / socket died mid-claim) is NOT a room-full
+      // rejection: the seat was never claimed, so recycle the socket and let
+      // reconnect re-claim it instead of publishing into a seatless room.
+      ws.close();
+      return;
+    }
+    if (!ack.ok) {
       // e.g. room-full: subscriptions still resolve so EventsNet.join()
       // can surface the proper "full" failure instead of a timeout.
       this.joinFailure = ack?.reason ?? "room-full";
@@ -193,7 +200,13 @@ export class EventsSocket {
         clearTimeout(timer);
         resolve(ack);
       });
-      ws.send(JSON.stringify({ ...frame, reqId }));
+      try {
+        ws.send(JSON.stringify({ ...frame, reqId }));
+      } catch {
+        clearTimeout(timer);
+        this.pendingAcks.delete(reqId);
+        resolve(null);
+      }
     });
   }
 
