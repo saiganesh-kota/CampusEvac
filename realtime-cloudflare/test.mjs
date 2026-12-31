@@ -95,6 +95,52 @@ await a.waitFor((f) => f.type === "game:publish:ack" && f.reqId === "g5");
 const verify = await fetch(`${BASE}/verify/${code}`).then((r) => r.json());
 ok("verify reads persisted progress", verify.steps === 1);
 
+// sender spoofing: client claims to be the guest; server stamps the seat
+a.send({ type: "game:publish", channel: "room", reqId: "s1",
+  message: { t: "sync", from: "p_guest", participant: { id: "p_guest", name: "Fake" } } });
+const spoof = await b.waitFor((f) => f.type === "game:message" && f.message?.t === "sync");
+ok("spoofed from/participant stamped to real seat",
+  spoof.from === "p_host" && spoof.message.from === "p_host" && spoof.message.participant.id === "p_host");
+
+// room snapshot for another room is rejected
+a.send({ type: "game:publish", channel: "room", reqId: "s2",
+  message: { t: "room", from: "p_host", room: { code: "ZZZZ99", rev: 99 } } });
+const badRoom = await a.waitFor((f) => f.type === "game:publish:ack" && f.reqId === "s2");
+ok("other-room snapshot rejected", badRoom.ok === false && badRoom.reason === "bad-room");
+
+// one connection cannot switch identity
+a.send({ type: "room:join", code, participantId: "p_evil", name: "Evil", reqId: "s3" });
+const switchAck = await a.waitFor((f) => f.type === "room:join:ack" && f.reqId === "s3");
+ok("seat switch on same connection blocked", switchAck.ok === false && switchAck.reason === "already-joined");
+
+// unjoined connection cannot publish
+const d = client("p_outsider", "Outsider");
+await sleep(400);
+d.send({ type: "game:publish", channel: "room", reqId: "s4", message: { t: "sync", from: "p_host" } });
+const unjoined = await d.waitFor((f) => f.type === "game:publish:ack" && f.reqId === "s4");
+ok("unjoined publish blocked", unjoined.ok === false && unjoined.reason === "not-joined");
+d.ws.close();
+
+// publish rate limit: burst past 120/min on one connection
+for (let i = 0; i < 130; i++)
+  a.send({ type: "game:publish", channel: "room", reqId: `rl${i}`, message: { t: "sync", from: "p_host" } });
+const limited = await a.waitFor(
+  (f) => f.type === "game:publish:ack" && f.ok === false && f.reason === "rate-limited", 8000);
+ok("publish burst rate-limited", !!limited);
+
+// report validation happens server-side before the 501
+const badReport = await fetch(`${BASE}/report`, { method: "POST",
+  headers: { "content-type": "application/json" },
+  body: JSON.stringify({ email: "not-an-email", summary: {} }) });
+ok("report bad email rejected 400", badReport.status === 400);
+
+// CORS only for the game's own origin
+const evilCors = await fetch(`${BASE}/health`, { headers: { origin: "https://evil.example" } });
+ok("CORS not granted to unknown origin", !evilCors.headers.get("access-control-allow-origin"));
+const goodCors = await fetch(`${BASE}/health`, { headers: { origin: "https://campusevac.vercel.app" } });
+ok("CORS granted to game origin",
+  goodCors.headers.get("access-control-allow-origin") === "https://campusevac.vercel.app");
+
 // report without mail key -> clean 501
 const report = await fetch(`${BASE}/report`, { method: "POST",
   headers: { "content-type": "application/json" },

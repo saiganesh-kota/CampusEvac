@@ -20,35 +20,92 @@
 // HTTP: GET /health, GET /verify/{code}, POST /report (optional Resend).
 
 const CODE_RE = /^[A-Z0-9]{4,8}$/;
+const PARTICIPANT_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const GAME_TYPES = new Set(["sync", "room", "reject", "leave", "progress", "intent", "ack"]);
 const MAX_MESSAGE_CHARS = 8000; // mirrors the old AppSync handler cap
+const MAX_FRAME_CHARS = 16384; // whole WebSocket frame, checked before parsing
 const MAX_SEATS = 2;
 
-const cors = {
-  "access-control-allow-origin": "*",
-  "access-control-allow-headers": "content-type",
-  "access-control-allow-methods": "GET,POST,OPTIONS",
+// Rate limits. Live position sync (live:warden, 12 Hz) keeps its own
+// 50 ms throttle below; these windows only cover join/publish/ping and
+// the HTTP endpoints, so normal play is nowhere near them.
+const LIMITS = {
+  join: { max: 10, windowMs: 60_000 }, // per connection
+  publish: { max: 120, windowMs: 60_000 }, // per connection, game:publish
+  ping: { max: 30, windowMs: 60_000 }, // per connection (legit: 1 per 2 s)
+  wsUpgrade: { max: 30, windowMs: 60_000 }, // per IP
+  report: { max: 5, windowMs: 60_000 }, // per IP
+  verify: { max: 60, windowMs: 60_000 }, // per IP
 };
-const json = (status, obj) =>
-  new Response(JSON.stringify(obj), { status, headers: { "content-type": "application/json", ...cors } });
+
+// Per-IP HTTP limiter. In-memory per Worker isolate: it stops bursts from
+// one address; it is not a global quota (that needs a shared store).
+const ipHits = new Map();
+function ipLimited(request, kind) {
+  const ip = request.headers.get("cf-connecting-ip") || "unknown";
+  const { max, windowMs } = LIMITS[kind];
+  const now = Date.now();
+  const key = `${kind}:${ip}`;
+  let hit = ipHits.get(key);
+  if (!hit || now - hit.start >= windowMs) {
+    hit = { start: now, count: 0 };
+    ipHits.set(key, hit);
+    if (ipHits.size > 5000) // opportunistic cleanup of expired windows
+      for (const [k, v] of ipHits) if (now - v.start >= windowMs) ipHits.delete(k);
+  }
+  hit.count += 1;
+  return hit.count > max;
+}
+
+// Only the game's own origins may read HTTP responses in a browser.
+// (WebSocket play is not CORS-bound; the room code is the capability.)
+const ALLOWED_ORIGINS = new Set(["https://campusevac.vercel.app"]);
+function corsHeaders(request) {
+  const origin = request.headers.get("origin") || "";
+  const local = /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin);
+  if (!ALLOWED_ORIGINS.has(origin) && !local) return {};
+  return {
+    "access-control-allow-origin": origin,
+    "access-control-allow-headers": "content-type",
+    "access-control-allow-methods": "GET,POST,OPTIONS",
+    vary: "origin",
+  };
+}
+const json = (status, obj, request) =>
+  new Response(JSON.stringify(obj), {
+    status,
+    headers: { "content-type": "application/json", ...(request ? corsHeaders(request) : {}) },
+  });
 
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
-    if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: cors });
-    if (url.pathname === "/health") return json(200, { ok: true, service: "campusevac-rt" });
+    if (request.method === "OPTIONS")
+      return new Response(null, { status: 204, headers: corsHeaders(request) });
+    if (url.pathname === "/health") return json(200, { ok: true, service: "campusevac-rt" }, request);
 
     if (url.pathname === "/report" && request.method === "POST") {
+      if (ipLimited(request, "report"))
+        return json(429, { error: "rate-limited" }, request);
+      // Validate on the server first; only then answer honestly about
+      // whether email is configured. The mail key, when set, lives in a
+      // Worker secret — never in the frontend.
+      const body = await request.text().catch(() => "");
+      if (body.length > 32768) return json(413, { error: "body-too-large" }, request);
+      let data;
+      try { data = JSON.parse(body); } catch { return json(400, { error: "bad-json" }, request); }
+      if (!data || typeof data !== "object" || !data.email || !data.summary)
+        return json(400, { error: "email+summary required" }, request);
+      if (typeof data.email !== "string" || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(data.email) || data.email.length > 254)
+        return json(400, { error: "bad-email" }, request);
+      if (typeof data.summary !== "string" && typeof data.summary !== "object")
+        return json(400, { error: "bad-summary" }, request);
+      if (JSON.stringify(data.summary).length > 20000)
+        return json(413, { error: "summary-too-large" }, request);
       // Optional report email (replaces SES). Without RESEND_API_KEY it is
       // skipped cleanly; the client shows the full report on screen anyway.
       if (!env.RESEND_API_KEY)
-        return json(501, { error: "email-not-configured", hint: "set RESEND_API_KEY or skip mailer" });
-      let data;
-      try { data = await request.json(); } catch { return json(400, { error: "bad-json" }); }
-      if (!data?.email || !data?.summary) return json(400, { error: "email+summary required" });
-      if (typeof data.email !== "string" || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(data.email) || data.email.length > 254)
-        return json(400, { error: "bad-email" });
-      if (JSON.stringify(data.summary).length > 20000) return json(413, { error: "summary-too-large" });
+        return json(501, { error: "email-not-configured", hint: "set RESEND_API_KEY or skip mailer" }, request);
       const r = await fetch("https://api.resend.com/emails", {
         method: "POST",
         headers: { authorization: `Bearer ${env.RESEND_API_KEY}`, "content-type": "application/json" },
@@ -59,26 +116,33 @@ export default {
           text: typeof data.summary === "string" ? data.summary : JSON.stringify(data.summary, null, 2),
         }),
       }).catch(() => null);
-      return r?.ok ? json(200, { ok: true }) : json(502, { error: "resend-failed" });
+      return r?.ok ? json(200, { ok: true }, request) : json(502, { error: "resend-failed" }, request);
     }
 
     const verify = url.pathname.match(/^\/verify\/([A-Za-z0-9]{4,8})$/);
     if (verify && request.method === "GET") {
+      if (ipLimited(request, "verify"))
+        return json(429, { error: "rate-limited" }, request);
       const code = verify[1].toUpperCase();
       const stub = env.ROOMS.get(env.ROOMS.idFromName(code));
-      return stub.fetch(`https://room/verify?code=${code}`);
+      const res = await stub.fetch(`https://room/verify?code=${code}`);
+      const headers = new Headers(res.headers);
+      for (const [k, v] of Object.entries(corsHeaders(request))) headers.set(k, v);
+      return new Response(res.body, { status: res.status, headers });
     }
 
     if (url.pathname === "/ws") {
+      if (ipLimited(request, "wsUpgrade"))
+        return json(429, { error: "rate-limited" }, request);
       const code = (url.searchParams.get("code") || "").toUpperCase();
-      if (!CODE_RE.test(code)) return json(400, { error: "bad-code" });
+      if (!CODE_RE.test(code)) return json(400, { error: "bad-code" }, request);
       if (request.headers.get("Upgrade") !== "websocket")
-        return json(426, { error: "websocket-upgrade-required" });
+        return json(426, { error: "websocket-upgrade-required" }, request);
       const stub = env.ROOMS.get(env.ROOMS.idFromName(code));
       return stub.fetch(request);
     }
 
-    return json(404, { error: "not-found" });
+    return json(404, { error: "not-found" }, request);
   },
 };
 
@@ -170,19 +234,41 @@ export class RoomDO {
     if (remaining > 0) await this.ctx.storage.setAlarm(Date.now() + 1000);
   }
 
+  // Per-connection fixed-window limiter; counters ride in the socket
+  // attachment so they survive hibernation with the connection.
+  connLimited(ws, att, kind) {
+    const { max, windowMs } = LIMITS[kind];
+    const now = Date.now();
+    att.rates = att.rates || {};
+    let hit = att.rates[kind];
+    if (!hit || now - hit.start >= windowMs) hit = att.rates[kind] = { start: now, count: 0 };
+    hit.count += 1;
+    ws.serializeAttachment(att);
+    return hit.count > max;
+  }
+
   webSocketMessage(ws, raw) {
+    if (typeof raw !== "string" || raw.length > MAX_FRAME_CHARS) return;
     let frame;
-    try { frame = JSON.parse(String(raw)); } catch { return; }
+    try { frame = JSON.parse(raw); } catch { return; }
+    if (!frame || typeof frame !== "object" || typeof frame.type !== "string") return;
     const att = ws.deserializeAttachment() || {};
-    const ack = (type, obj) => frame.reqId && this.send(ws, { type, reqId: frame.reqId, ...obj });
+    const reqId = typeof frame.reqId === "string" && frame.reqId.length <= 64 ? frame.reqId : null;
+    const ack = (type, obj) => reqId && this.send(ws, { type, reqId, ...obj });
 
     switch (frame.type) {
       case "room:join": {
+        if (this.connLimited(ws, att, "join"))
+          return ack("room:join:ack", { ok: false, reason: "rate-limited" });
         const code = String(frame.code || "").toUpperCase();
-        const participantId = String(frame.participantId || "").slice(0, 64);
-        const name = String(frame.name || "").slice(0, 16);
-        if (!CODE_RE.test(code) || !participantId || (att.code && code !== att.code))
+        const participantId = String(frame.participantId || "");
+        const name = String(frame.name || "").replace(/[\u0000-\u001f\u007f]/g, "").slice(0, 16);
+        // Join code must match the room this socket connected to, and one
+        // connection holds one seat: it cannot switch identity mid-room.
+        if (!CODE_RE.test(code) || !PARTICIPANT_RE.test(participantId) || (att.code && code !== att.code))
           return ack("room:join:ack", { ok: false, reason: "bad-join" });
+        if (att.participantId && att.participantId !== participantId)
+          return ack("room:join:ack", { ok: false, reason: "already-joined" });
         const existing = [...this.sql.exec(
           "SELECT * FROM members WHERE participant_id=?", participantId)][0];
         const count = [...this.sql.exec("SELECT COUNT(*) AS n FROM members")][0].n;
@@ -202,13 +288,29 @@ export class RoomDO {
       }
 
       case "game:publish": {
+        // Only a joined seat may publish; the sender is stamped from the
+        // seat this connection claimed, never trusted from the client.
         if (!att.participantId) return ack("game:publish:ack", { ok: false, reason: "not-joined" });
+        if (this.connLimited(ws, att, "publish"))
+          return ack("game:publish:ack", { ok: false, reason: "rate-limited" });
         const { channel } = frame;
-        const message = frame.message && typeof frame.message === "object"
+        const message = frame.message && typeof frame.message === "object" && !Array.isArray(frame.message)
           ? { ...frame.message, from: att.participantId } : frame.message;
+        if (message && typeof message === "object") {
+          // Nested identities are stamped too, and a room snapshot must
+          // belong to this room — no publishing into another room's state.
+          if (message.participant && typeof message.participant === "object")
+            message.participant = { ...message.participant, id: att.participantId };
+          if (message.room && typeof message.room === "object" && att.code &&
+              String(message.room.code || "").toUpperCase() !== att.code)
+            return ack("game:publish:ack", { ok: false, reason: "bad-room" });
+        }
         const err = this.validGameMessage(channel, message);
         if (err) return ack("game:publish:ack", { ok: false, reason: err });
-        const id = message.id ?? message.key ?? message.idempotencyKey ?? null;
+        const rawId = message.id ?? message.key ?? message.idempotencyKey ?? null;
+        if (rawId != null && (typeof rawId !== "string" && typeof rawId !== "number" || String(rawId).length > 128))
+          return ack("game:publish:ack", { ok: false, reason: "bad-id" });
+        const id = rawId;
         if (id != null) {
           const key = `${channel}:${id}`;
           const seen = [...this.sql.exec("SELECT key FROM seen WHERE key=?", key)][0];
@@ -228,7 +330,8 @@ export class RoomDO {
         if (!att.participantId) return;
         const now = Date.now();
         if (now - (att.lastLiveAt || 0) < 50) return; // >20/s dropped, stale positions are useless
-        if (!frame.state || JSON.stringify(frame.state).length > MAX_MESSAGE_CHARS) return;
+        if (!frame.state || typeof frame.state !== "object" ||
+            JSON.stringify(frame.state).length > MAX_MESSAGE_CHARS) return;
         ws.serializeAttachment({ ...att, lastLiveAt: now });
         this.broadcast(att.participantId, { type: "live:warden", state: frame.state, from: att.participantId });
         return;
@@ -236,10 +339,12 @@ export class RoomDO {
 
       case "presence:ping": {
         if (!att.participantId) return;
+        if (this.connLimited(ws, att, "ping")) return;
         this.sql.exec("UPDATE members SET online=1, last_seen=? WHERE participant_id=?",
           Date.now(), att.participantId);
+        const at = typeof frame.at === "number" && Number.isFinite(frame.at) ? frame.at : Date.now();
         this.broadcast(att.participantId,
-          { type: "presence:ping", from: att.participantId, at: frame.at ?? Date.now() });
+          { type: "presence:ping", from: att.participantId, at });
         return;
       }
 
