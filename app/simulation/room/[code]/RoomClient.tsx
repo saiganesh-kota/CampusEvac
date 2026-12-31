@@ -148,5 +148,5 @@ export default function RoomClient({ code }: { code: string }) {
 }
 
 function Frame({ code, children, onBack }: { code: string; children: React.ReactNode; onBack?: () => void }) {
-  return <main className="brutal-grid relative min-h-0 flex-1 overflow-y-auto text-ink"><div className="mx-auto flex min-h-full max-w-5xl flex-col px-5 py-5 sm:px-8 sm:py-8"><Link href="/simulation/rooms" onClick={onBack} className="border-b-2 border-ink pb-4 text-[11px] font-black uppercase tracking-[0.18em] hover:text-violet">&lt;- drills</Link><div className="mt-12 max-w-3xl">{children}</div><div className="mt-auto pt-16 text-[10px] font-bold uppercase tracking-[0.16em] text-ink-soft">drill / {code} / AWS AppSync Events</div></div></main>;
+  return <main className="brutal-grid relative min-h-0 flex-1 overflow-y-auto text-ink"><div className="mx-auto flex min-h-full max-w-5xl flex-col px-5 py-5 sm:px-8 sm:py-8"><Link href="/simulation/rooms" onClick={onBack} className="border-b-2 border-ink pb-4 text-[11px] font-black uppercase tracking-[0.18em] hover:text-violet">&lt;- drills</Link><div className="mt-12 max-w-3xl">{children}</div><div className="mt-auto pt-16 text-[10px] font-bold uppercase tracking-[0.16em] text-ink-soft">drill / {code} / Cloudflare realtime</div></div></main>;
 }

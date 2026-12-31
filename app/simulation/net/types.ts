@@ -17,7 +17,7 @@ export const COUNTDOWN_MS = 10_000;
 
 /* -- presence ------------------------------------------------------------
    A closed tab sends nothing, so absence has to be inferred from silence. Every client
-   pings on /live/{code}/presence, which is broadcast only and never written to DynamoDB. */
+   pings on /live/{code}/presence, which is broadcast only and never persisted. */
 
 /** How often each client announces itself. */
 export const PRESENCE_PING_MS = 2_000;
@@ -200,7 +200,7 @@ export type JoinResult =
 
 /** The simulation speaks intents and receives role-scoped events; the transport owns the room. */
 export interface NetClient {
-  connect(code: string): Promise<void>;
+  connect(code: string, participantId?: string, name?: string): Promise<void>;
   disconnect(): void;
   createRoom(room: DrillRoom): Promise<DrillRoom>;
   join(code: string, participant: Participant): Promise<JoinResult>;

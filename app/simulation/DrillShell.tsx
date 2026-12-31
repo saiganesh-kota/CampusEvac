@@ -46,6 +46,11 @@ const DrillCanvas = dynamic(() => import("./DrillCanvas"), {
 });
 
 const STEPS: ScenarioObjectId[] = [...CRITICAL_SCENARIO_OBJECTS, "main-exit"];
+
+/** Free realtime server base URL (Cloudflare Worker /verify + /report). Empty in solo-only builds. */
+const REALTIME_URL = (process.env.NEXT_PUBLIC_REALTIME_URL?.trim().replace(/\/+$/, "") ?? "")
+  .replace(/^wss:/, "https:")
+  .replace(/^ws:/, "http:");
 const placeName = (id: ScenarioObjectId) => roomById(scenarioObjectById(id).room).name.split(" / ").pop();
 
 /* ------------------------------------------------------------------ pieces */
@@ -736,23 +741,43 @@ type Verdict = { verified: boolean; reasons: string[] };
 /**
  * Advisory badge on the end card.
  *
- * Checks the finished drill against its own recorded history. It never changes the result
- * and never explains itself when the check could not run: if AWS is not configured, the
- * query fails or the route is slow, this renders nothing at all rather than accusing a
- * player of cheating because of an infrastructure problem.
+ * Checks the finished drill against its own recorded history on the realtime
+ * server. It never changes the result and never explains itself when the
+ * check could not run: if no server is configured, persistence is off, the
+ * query fails or it is slow, this renders nothing at all rather than accusing
+ * a player of cheating because of an infrastructure problem.
  */
 function VerificationBadge({ code }: { code: string | null }) {
   const [verdict, setVerdict] = useState<Verdict | null>(null);
 
   useEffect(() => {
-    if (!code) return;
+    if (!code || !REALTIME_URL) return;
     const abort = new AbortController();
     // a slow check is a check that did not happen; the end screen never waits on it
     const giveUp = window.setTimeout(() => abort.abort(), 6_000);
-    fetch(`/api/verify/${code}`, { signal: abort.signal })
-      .then((response) => (response.ok ? (response.json() as Promise<Verdict>) : null))
+    fetch(`${REALTIME_URL}/verify/${code}`, { signal: abort.signal })
+      .then((response) =>
+        response.ok
+          ? (response.json() as Promise<{
+              verified?: boolean;
+              reason?: string;
+              steps?: number;
+              spacingOk?: boolean;
+              totalOk?: boolean;
+            }>)
+          : null,
+      )
       .then((value) => {
-        if (value && typeof value.verified === "boolean") setVerdict(value);
+        if (!value || typeof value.verified !== "boolean") return;
+        if (value.reason === "persistence-off") return; // check could not run: stay silent
+        const reasons: string[] = [];
+        if (!value.verified) {
+          if (!value.steps) reasons.push("No objective history was recorded for this room.");
+          if (value.spacingOk === false) reasons.push("Objectives were recorded too close together.");
+          if (value.totalOk === false) reasons.push("The recorded run was too short for a full drill.");
+          if (!reasons.length) reasons.push("The recorded history did not pass the advisory check.");
+        }
+        setVerdict({ verified: value.verified, reasons });
       })
       .catch(() => {
         /* unavailable is not a finding */
@@ -793,84 +818,44 @@ function VerificationBadge({ code }: { code: string | null }) {
   );
 }
 
-type MailerStage = "idle" | "sending" | "verify" | "sent" | "error";
-
-/** How long the end card keeps watching for the participant to confirm their address. */
-const VERIFY_POLL_MS = 3_000;
-const VERIFY_WINDOW_MS = 10 * 60_000;
+type MailerStage = "idle" | "sending" | "sent" | "error";
 
 /**
- * Emails the participant their own report.
- *
- * SES will not deliver to an unverified address while the account is in the sandbox, so an
- * unknown address is sent a confirmation link and the run is held server-side. This then
- * polls until it lands, which is why the wait is explained on screen rather than silent.
+ * Emails the participant their own report via the realtime server's optional
+ * Resend integration (POST {REALTIME_URL}/report). Hidden entirely when no
+ * realtime server is configured; if the server has no mail key it answers
+ * 501 and the form says so plainly instead of pretending mail was sent.
+ * The on-screen debrief is always the full report either way.
  */
 function ReportMailer() {
   const warden = useSimulation((state) => state.mode.kind === "warden");
   const code = useSession((state) => state.code);
   const [email, setEmail] = useState("");
   const [stage, setStage] = useState<MailerStage>("idle");
-  // A returning player is already verified, so the report goes out without the extra step.
-  const [knownAddress, setKnownAddress] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [timedOut, setTimedOut] = useState(false);
   const address = email.trim();
 
-  useEffect(() => {
-    if (stage !== "verify" || !address) return;
-    const startedAt = Date.now();
-    let cancelled = false;
-
-    const poll = async () => {
-      if (cancelled) return;
-      if (Date.now() - startedAt > VERIFY_WINDOW_MS) {
-        setTimedOut(true);
-        return;
-      }
-      try {
-        const response = await fetch(`/api/report/status?email=${encodeURIComponent(address)}`);
-        const body = (await response.json().catch(() => ({}))) as { status?: string };
-        if (!cancelled && body.status === "sent") {
-          setKnownAddress(false);
-          setStage("sent");
-          return;
-        }
-      } catch {
-        /* offline or a blip: the next tick tries again */
-      }
-      if (!cancelled) timer = window.setTimeout(poll, VERIFY_POLL_MS);
-    };
-
-    let timer = window.setTimeout(poll, VERIFY_POLL_MS);
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timer);
-    };
-  }, [stage, address]);
-
-  if (warden) return null;
+  if (warden || !REALTIME_URL) return null;
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
     if (stage === "sending" || !address) return;
     setStage("sending");
     setError(null);
-    setTimedOut(false);
     try {
-      const response = await fetch("/api/report", {
+      const response = await fetch(`${REALTIME_URL}/report`, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ email: address, summary: drillSummary(code) }),
       });
-      const body = (await response.json().catch(() => ({}))) as { status?: string; error?: string };
-      if (response.ok && body.status === "sent") {
-        setKnownAddress(true);
+      if (response.ok) {
         setStage("sent");
-      } else if (response.ok && body.status === "verify") setStage("verify");
-      else {
+      } else if (response.status === 501) {
         setStage("error");
-        setError(body.error ?? "Could not send the report.");
+        setError("Email reports are not configured on this server. Your full report is on this screen.");
+      } else {
+        setStage("error");
+        setError("Could not send the report. Your full report is on this screen.");
       }
     } catch {
       setStage("error");
@@ -881,40 +866,10 @@ function ReportMailer() {
   if (stage === "sent")
     return (
       <div className="mt-5 border-2 border-ink bg-mint/25 px-3 py-2.5">
-        <div className="text-[10px] font-black uppercase tracking-[0.16em]">
-          {knownAddress ? "Address already verified - sending now" : "Verified - report sent"}
-        </div>
+        <div className="text-[10px] font-black uppercase tracking-[0.16em]">Report sent</div>
         <p className="mt-0.5 text-[12px] leading-snug">
-          {knownAddress ? "No confirmation needed this time. " : "Thanks for confirming. "}
           On its way to <b>{address}</b>. If it is not there in a minute, check spam.
         </p>
-      </div>
-    );
-
-  if (stage === "verify")
-    return (
-      <div className="mt-5 border-2 border-ink bg-sun/25 px-3 py-2.5">
-        <div className="text-[10px] font-black uppercase tracking-[0.16em]">One step first</div>
-        <p className="mt-0.5 text-[12px] leading-snug">
-          We sent a confirmation link to <b>{address}</b>. Open it, and your report arrives here within
-          a few seconds. Keep this page open.
-        </p>
-        {timedOut ? (
-          <button
-            onClick={() => {
-              setTimedOut(false);
-              setStage("verify");
-            }}
-            className="mt-2 border-2 border-ink px-2.5 py-1 text-[10px] font-black uppercase tracking-wider"
-          >
-            Still waiting - check again
-          </button>
-        ) : (
-          <div className="mt-2 flex items-center gap-2 text-[10px] font-black uppercase tracking-[0.16em] text-ink-soft">
-            <span className="inline-block h-2 w-2 animate-pulse bg-ink" aria-hidden />
-            Waiting for confirmation
-          </div>
-        )}
       </div>
     );
 

@@ -1,0 +1,210 @@
+"use client";
+
+/**
+ * Socket.io transport for the free self-hosted realtime server
+ * (campusevac-server/server.mjs), replacing AWS AppSync Events.
+ *
+ * The public surface is deliberately the same one EventsNet already used
+ * against AppSync — subscribe(channel, onEvent) / publish(channel, events,
+ * volatile) / close() — so all lobby, role-draw and command logic above this
+ * file is untouched. Channel strings keep their old shape and are translated
+ * here:
+ *
+ *   /game/{code}/room|cmd  -> "game:publish" {channel, message} (acked)
+ *   /game/{code}/*  (sub)  <- "game:message" {channel, message, from}
+ *   /live/{code}/warden    -> "live:warden" (volatile, 12 Hz snapshots)
+ *   /live/{code}/presence  -> "presence:ping" (server stamps the sender)
+ *
+ * The server additionally needs an explicit room seat ("room:join") before it
+ * relays anything, so the caller identifies itself via identify() before
+ * subscribing. On every (re)connect the seat is re-claimed and any queued
+ * non-volatile publishes are flushed; volatile publishes while offline are
+ * dropped, exactly as with AppSync.
+ */
+
+import { io, type Socket } from "socket.io-client";
+
+const REALTIME_URL = process.env.NEXT_PUBLIC_REALTIME_URL?.trim().replace(/\/+$/, "") ?? "";
+
+const MAX_QUEUED = 50;
+
+export interface Subscription {
+  /** Resolves once the socket is connected and the room seat is claimed. */
+  ready: Promise<void>;
+  close: () => void;
+}
+
+type ChannelKind = "game" | "warden" | "presence";
+
+interface Subscriber {
+  kind: ChannelKind;
+  onEvent: (payload: unknown) => void;
+  settle: { resolve: () => void; reject: (error: Error) => void } | null;
+}
+
+interface QueuedPublish {
+  channel: string;
+  events: unknown[];
+}
+
+const kindOf = (channel: string): ChannelKind =>
+  channel.endsWith("/warden") ? "warden" : channel.endsWith("/presence") ? "presence" : "game";
+
+/** One socket per drill. socket.io-client reconnects with backoff itself. */
+export class EventsSocket {
+  private socket: Socket | null = null;
+  private joined = false;
+  private closed = false;
+  private identity: { code: string; participantId: string; name: string } | null = null;
+  private readonly subscribers = new Set<Subscriber>();
+  private readonly queue: QueuedPublish[] = [];
+  /** Set when the server refuses the seat (e.g. both seats already taken). */
+  joinFailure: string | null = null;
+
+  constructor() {
+    if (!REALTIME_URL)
+      throw new Error(
+        "Realtime server is not configured: set NEXT_PUBLIC_REALTIME_URL before building (solo practice needs no server)",
+      );
+    const socket = io(REALTIME_URL, {
+      transports: ["websocket", "polling"],
+      reconnectionDelayMax: 10_000,
+    });
+    this.socket = socket;
+
+    socket.on("connect", () => void this.claimSeat());
+    socket.on("disconnect", () => {
+      this.joined = false;
+    });
+    socket.on("connect_error", (error) => {
+      // Subscriptions only settle on success; EventsNet's connect timeout
+      // turns a dead server into the existing "timeout" UI state.
+      console.warn("[realtime] connect error", error.message);
+    });
+    socket.on("game:message", (payload: { message?: unknown }) => {
+      if (payload && "message" in payload) this.deliver("game", payload.message);
+    });
+    socket.on("live:warden", (state: unknown) => this.deliver("warden", state));
+    socket.on("presence:ping", (ping: unknown) => this.deliver("presence", ping));
+    socket.on("room:reject", (payload: { reason?: string }) => {
+      this.joinFailure = payload?.reason ?? "room-full";
+    });
+    // presence:timeout / presence:left need no wiring: EventsNet already
+    // infers absence from ping silence (5 s timeout + 10 s grace), which is
+    // the same policy the server sweeps with.
+  }
+
+  /** Must be called before subscribe/publish so the seat can be claimed. */
+  identify(code: string, participantId: string, name: string) {
+    this.identity = { code, participantId, name };
+    if (this.socket?.connected) void this.claimSeat();
+  }
+
+  subscribe(channel: string, onEvent: (payload: unknown) => void): Subscription {
+    const subscriber: Subscriber = { kind: kindOf(channel), onEvent, settle: null };
+    const ready = new Promise<void>((resolve, reject) => {
+      subscriber.settle = { resolve, reject };
+    });
+    this.subscribers.add(subscriber);
+    if (this.joined) this.settle(subscriber, null);
+    return {
+      ready,
+      close: () => {
+        this.subscribers.delete(subscriber);
+      },
+    };
+  }
+
+  /** Volatile events (high-frequency snapshots) are dropped while offline instead of queued. */
+  publish(channel: string, events: unknown[], volatile = false) {
+    if (this.closed) return;
+    if (!this.joined) {
+      if (!volatile && this.queue.length < MAX_QUEUED) this.queue.push({ channel, events });
+      return;
+    }
+    this.send(channel, events);
+  }
+
+  close() {
+    this.closed = true;
+    this.joined = false;
+    this.subscribers.clear();
+    this.queue.length = 0;
+    const socket = this.socket;
+    this.socket = null;
+    if (socket) {
+      // Free the seat immediately; a plain disconnect keeps it for the
+      // server's reconnect grace, which is only wanted for network drops.
+      socket.emit("room:leave");
+      socket.close();
+    }
+  }
+
+  private async claimSeat() {
+    const socket = this.socket;
+    const identity = this.identity;
+    if (!socket || !identity || this.closed) return;
+    try {
+      const ack = (await socket
+        .timeout(8_000)
+        .emitWithAck("room:join", identity)) as { ok?: boolean; reason?: string };
+      if (this.closed || this.socket !== socket) return;
+      if (!ack?.ok) {
+        // e.g. room-full: subscriptions still resolve so EventsNet.join()
+        // can surface the proper "full" failure instead of a timeout.
+        this.joinFailure = ack?.reason ?? "room-full";
+        this.joined = true;
+        for (const subscriber of this.subscribers) this.settle(subscriber, null);
+        this.queue.length = 0;
+        return;
+      }
+      this.joinFailure = null;
+      this.joined = true;
+      for (const subscriber of this.subscribers) this.settle(subscriber, null);
+      for (const queued of this.queue.splice(0)) this.send(queued.channel, queued.events);
+    } catch (error) {
+      console.warn("[realtime] room:join failed", error);
+    }
+  }
+
+  private send(channel: string, events: unknown[]) {
+    const socket = this.socket;
+    if (!socket) return;
+    const kind = kindOf(channel);
+    for (const event of events) {
+      if (kind === "warden") {
+        socket.volatile.emit("live:warden", event);
+      } else if (kind === "presence") {
+        const at = (event as { at?: number } | null)?.at ?? Date.now();
+        socket.volatile.emit("presence:ping", { at });
+      } else {
+        const gameChannel = channel.endsWith("/cmd") ? "cmd" : "room";
+        socket.emit(
+          "game:publish",
+          { channel: gameChannel, message: event },
+          (ack: { ok?: boolean; reason?: string }) => {
+            if (ack && !ack.ok) console.warn("[realtime] game:publish rejected", ack.reason);
+          },
+        );
+      }
+    }
+  }
+
+  private deliver(kind: ChannelKind, payload: unknown) {
+    for (const subscriber of this.subscribers) {
+      if (subscriber.kind !== kind) continue;
+      try {
+        subscriber.onEvent(payload);
+      } catch (error) {
+        console.error("[realtime] event handler failed", error);
+      }
+    }
+  }
+
+  private settle(subscriber: Subscriber, error: Error | null) {
+    if (!subscriber.settle) return;
+    if (error) subscriber.settle.reject(error);
+    else subscriber.settle.resolve();
+    subscriber.settle = null;
+  }
+}

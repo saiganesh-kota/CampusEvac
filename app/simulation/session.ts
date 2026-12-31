@@ -142,7 +142,7 @@ export const useSession = create<SessionState>()((set, get) => {
       };
 
       try {
-        await net.connect(code);
+        await net.connect(code, participant.id, participant.name);
         if (seedRoom) await net.createRoom({ ...seedRoom, drillId: seedRoom.drillId || `drill_${code}`, hostId: "" });
       } catch (error) {
         const message = error instanceof Error ? error.message.toLowerCase() : "";

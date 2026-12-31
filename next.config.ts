@@ -8,9 +8,9 @@ const origin = (url: string | undefined) => {
   }
 };
 
-const realtimeOrigin = origin(process.env.NEXT_PUBLIC_EVENTS_REALTIME_URL);
-const httpHost = process.env.NEXT_PUBLIC_EVENTS_HTTP_HOST?.trim();
-const httpOrigin = httpHost ? `https://${httpHost}` : "";
+const realtimeOrigin = origin(process.env.NEXT_PUBLIC_REALTIME_URL);
+// Socket.io upgrades to wss:// on the same host; CSP needs both schemes.
+const realtimeWsOrigin = realtimeOrigin.replace(/^https:/, "wss:").replace(/^http:/, "ws:");
 
 /**
  * Production only: `next dev` needs eval and its own HMR socket.
@@ -23,7 +23,7 @@ const contentSecurityPolicy = [
   "style-src 'self' 'unsafe-inline'",
   "img-src 'self' data: blob:",
   "font-src 'self'",
-  `connect-src 'self' ${realtimeOrigin} ${httpOrigin}`.replace(/\s+/g, " ").trim(),
+  `connect-src 'self' ${realtimeOrigin} ${realtimeWsOrigin}`.replace(/\s+/g, " ").trim(),
   "worker-src 'self' blob:",
   "object-src 'none'",
   "base-uri 'self'",
@@ -43,23 +43,8 @@ const securityHeaders = [
     : []),
 ];
 
-/**
- * Server-side configuration that has to survive the build.
- *
- * Amplify exposes its environment variables to the build shell but not to the SSR compute
- * runtime, so a route handler reading process.env at request time finds nothing there.
- * Listing the keys here inlines their build-time values into the server bundle, which is 
- * what makes them readable in the deployed function. Empty keys are dropped rather than 
- * inlined, so an unset value falls through to whatever the runtime does provide.
- */
-const RUNTIME_KEYS = ["SES_REGION", "REPORTS_TABLE", "REPORT_FROM_EMAIL", "POLLY_REGION"];
-const runtimeEnv = Object.fromEntries(
-  RUNTIME_KEYS.map((key) => [key, process.env[key]?.trim() ?? ""]).filter(([, value]) => value !== ""),
-) as Record<string, string>;
-
 const nextConfig: NextConfig = {
   poweredByHeader: false,
-  env: runtimeEnv,
   async headers() {
     return [
       { source: "/:path*", headers: securityHeaders },

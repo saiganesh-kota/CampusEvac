@@ -35,13 +35,13 @@ const PRESENCE_SWEEP_MS = 1_000;
 type WardenIntent = Exclude<ClientIntent, { type: "evacuee-state" }>;
 type WardenCommand = Extract<ClientIntent, { type: "warden-command" }>;
 
-/** /game/{code}/room and /game/{code}/cmd. The namespace handler stores each one in DynamoDB. */
+/** /game/{code}/room and /game/{code}/cmd. The realtime server relays and optionally persists each one. */
 type GameMessage =
   | { t: "sync"; from: string; participant?: Participant }
   | { t: "room"; from: string; room: DrillRoom }
   | { t: "reject"; from: string; to: string; reason: JoinFailure }
   | { t: "leave"; from: string }
-  /** Written to DynamoDB for the debrief and the end-of-drill check. Drives no UI. */
+  /** Persisted by the realtime server for the debrief and the end-of-drill check. Drives no UI. */
   | { t: "progress"; from: string; step: ScenarioObjectId; at: number; elapsed: number }
   | { t: "intent"; from: string; intent: WardenIntent }
   | { t: "ack"; from: string; to: string; acknowledgement: CommandAcknowledgement };
@@ -141,7 +141,7 @@ function wardenState(room: DrillRoom, drill: DrillAuthority, warden: Participant
 }
 
 /**
- * Two-seat drill over AWS AppSync Events, with no game server:
+ * Two-seat drill over the Cloudflare Worker realtime server (transport only):
  * - the host browser owns the lobby (admission, countdown, role draw);
  * - once active, the evacuee browser owns the drill. It already runs movement and smoke, so it
  *   validates warden intents and streams role-scoped warden snapshots at the publish rate.
@@ -164,10 +164,13 @@ export class EventsNet implements NetClient {
   /** Last presence ping per participant id. */
   private readonly lastSeen = new Map<string, number>();
 
-  async connect(code: string) {
+  async connect(code: string, participantId = "", name = "") {
     this.code = code;
+    if (participantId) this.myId = participantId;
     const socket = new EventsSocket();
     this.socket = socket;
+    // The server relays nothing until this browser claims its room seat.
+    socket.identify(code, participantId, name);
     const game = socket.subscribe(`/game/${code}/*`, (payload) => this.receive(payload as GameMessage));
     const live = socket.subscribe(`/live/${code}/warden`, (payload) => this.receiveLive(payload as LiveMessage));
     const presence = socket.subscribe(`/live/${code}/presence`, (payload) =>
@@ -216,6 +219,9 @@ export class EventsNet implements NetClient {
 
   async join(code: string, participant: Participant): Promise<JoinResult> {
     this.myId = participant.id;
+    // Both server seats taken by other participants: fail fast as "full"
+    // instead of waiting out the sync timeout.
+    if (this.socket?.joinFailure === "room-full" && !this.lobbyOwner) return { error: "full" };
     if (this.lobbyOwner && this.room) {
       const failure = this.admit(participant);
       return failure ? { error: failure } : { room: this.room };

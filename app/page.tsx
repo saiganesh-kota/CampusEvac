@@ -69,9 +69,9 @@ const OBJECTIVES = [
 ];
 
 const STACK = [
-  { name: "AppSync Events", icon: WifiConnected01Icon, body: "Managed WebSocket pub/sub. Lobby, warden commands and 12 position updates a second." },
-  { name: "DynamoDB", icon: Database01Icon, body: "Every lobby action and command written as an event log, expired after seven days." },
-  { name: "Bedrock", icon: AiBrain01Icon, body: "Optional Nova narration for the briefing, with an authored fallback when it is off." },
+  { name: "Cloudflare Workers", icon: WifiConnected01Icon, body: "Durable Object realtime relay. Lobby, warden commands and 12 position updates a second." },
+  { name: "SQLite event log", icon: Database01Icon, body: "Lobby actions and commands recorded in the room object, expired after seven days." },
+  { name: "Browser narration", icon: AiBrain01Icon, body: "Pre-rendered briefing clips plus live browser speech for situational lines." },
 ];
 
 /* -- page --------------------------------------------------------------- */

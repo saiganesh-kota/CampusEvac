@@ -1,117 +1,155 @@
 "use client";
 
 /**
- * Minimal AWS AppSync Events WebSocket client using API key auth.
- * Protocol: https://docs.aws.amazon.com/appsync/latest/eventapi/event-api-websocket-protocol.html
+ * Native WebSocket transport to the Cloudflare Worker + Durable Object
+ * realtime server (~/workspace/free-deploy/campusevac-cloudflare), replacing
+ * AWS AppSync Events. No card, no Git: the Worker deploys with
+ * `npx wrangler deploy` from a local folder and lives on *.workers.dev.
+ *
+ * The public surface is deliberately the same one EventsNet already used
+ * against AppSync — subscribe(channel, onEvent) / publish(channel, events,
+ * volatile) / close() — so all lobby, role-draw and command logic above this
+ * file is untouched. Channel strings keep their old shape and are translated
+ * here into JSON frames:
+ *
+ *   /game/{code}/room|cmd  -> {type:"game:publish", channel, message} (acked)
+ *   /game/{code}/*  (sub)  <- {type:"game:message", channel, message, from}
+ *   /live/{code}/warden    -> {type:"live:warden", state} (volatile, 12 Hz)
+ *   /live/{code}/presence  -> {type:"presence:ping", at} (server stamps from)
+ *
+ * The server needs an explicit room seat ("room:join") before it relays
+ * anything, so the caller identifies itself via identify() before
+ * subscribing. On every reconnect the seat is re-claimed and queued
+ * non-volatile publishes are flushed; volatile publishes while offline are
+ * dropped, exactly as with AppSync.
+ *
+ * NEXT_PUBLIC_REALTIME_URL may be https://…workers.dev or wss://…workers.dev;
+ * both are normalised. The Socket.io variant of this adapter is kept beside
+ * this file as events.socketio.fallback.ts.txt.
  */
 
-const HOST = process.env.NEXT_PUBLIC_EVENTS_HTTP_HOST?.trim() ?? "";
-const REALTIME_URL = process.env.NEXT_PUBLIC_EVENTS_REALTIME_URL?.trim() ?? "";
-const API_KEY = process.env.NEXT_PUBLIC_EVENTS_API_KEY?.trim() ?? "";
+const RAW_URL = process.env.NEXT_PUBLIC_REALTIME_URL?.trim().replace(/\/+$/, "") ?? "";
 
-const MAX_EVENTS_PER_PUBLISH = 5;
+/** https://host — for /verify and /report fetches. */
+export const REALTIME_HTTP_URL = RAW_URL.replace(/^wss:/, "https:").replace(/^ws:/, "http:");
+/** wss://host — for the WebSocket itself. */
+const REALTIME_WS_URL = RAW_URL.replace(/^https:/, "wss:").replace(/^http:/, "ws:");
+
 const MAX_QUEUED = 50;
 const MAX_RETRY_MS = 10_000;
-
-type ServerMessage = {
-  type: string;
-  id?: string;
-  event?: unknown;
-  errors?: unknown;
-  connectionTimeoutMs?: number;
-};
-
-type Subscriber = {
-  channel: string;
-  onEvent: (payload: unknown) => void;
-  settle: { resolve: () => void; reject: (error: Error) => void } | null;
-};
+const JOIN_ACK_TIMEOUT_MS = 8_000;
 
 export interface Subscription {
-  /** Resolves on the first `subscribe_success`. */
+  /** Resolves once the socket is open and the room seat is claimed. */
   ready: Promise<void>;
   close: () => void;
 }
 
-const authorization = () => ({ host: HOST, "x-api-key": API_KEY });
+type ChannelKind = "game" | "warden" | "presence";
 
-const base64Url = (value: unknown) =>
-  btoa(JSON.stringify(value)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+interface Subscriber {
+  kind: ChannelKind;
+  onEvent: (payload: unknown) => void;
+  settle: { resolve: () => void; reject: (error: Error) => void } | null;
+}
+
+interface QueuedPublish {
+  channel: string;
+  events: unknown[];
+}
+
+const kindOf = (channel: string): ChannelKind =>
+  channel.endsWith("/warden") ? "warden" : channel.endsWith("/presence") ? "presence" : "game";
 
 let counter = 0;
-const operationId = () => `${Date.now().toString(36)}-${(++counter).toString(36)}`;
+const requestId = () => `${Date.now().toString(36)}-${(++counter).toString(36)}`;
 
-/** One socket per drill. Reconnects with jittered backoff and restores its subscriptions. */
+/** One socket per drill. Reconnects with jittered backoff, re-claims its seat. */
 export class EventsSocket {
   private ws: WebSocket | null = null;
-  private ready = false;
+  private joined = false;
   private closed = false;
   private attempts = 0;
-  private timeoutMs = 300_000;
-  private watchdog: ReturnType<typeof setTimeout> | null = null;
   private retry: ReturnType<typeof setTimeout> | null = null;
-  private readonly subscribers = new Map<string, Subscriber>();
-  private readonly queue: string[] = [];
+  private identity: { code: string; participantId: string; name: string } | null = null;
+  private readonly subscribers = new Set<Subscriber>();
+  private readonly queue: QueuedPublish[] = [];
+  private readonly pendingAcks = new Map<string, (ack: { ok?: boolean; reason?: string }) => void>();
+  /** Set when the server refuses the seat (e.g. both seats already taken). */
+  joinFailure: string | null = null;
 
   constructor() {
-    if (!HOST || !REALTIME_URL || !API_KEY)
-      throw new Error("AppSync Events is not configured: set NEXT_PUBLIC_EVENTS_* in .env.local");
-    this.open();
+    if (!RAW_URL)
+      throw new Error(
+        "Realtime server is not configured: set NEXT_PUBLIC_REALTIME_URL before building (solo practice needs no server)",
+      );
+  }
+
+  /** Must be called before subscribe/publish so the seat can be claimed. */
+  identify(code: string, participantId: string, name: string) {
+    this.identity = { code, participantId, name };
+    if (!this.ws && !this.closed) this.open();
   }
 
   subscribe(channel: string, onEvent: (payload: unknown) => void): Subscription {
-    const id = operationId();
+    const subscriber: Subscriber = { kind: kindOf(channel), onEvent, settle: null };
     const ready = new Promise<void>((resolve, reject) => {
-      this.subscribers.set(id, { channel, onEvent, settle: { resolve, reject } });
+      subscriber.settle = { resolve, reject };
     });
-    if (this.ready) this.sendSubscribe(id, channel);
+    this.subscribers.add(subscriber);
+    if (this.joined) this.settle(subscriber, null);
     return {
       ready,
       close: () => {
-        if (this.subscribers.delete(id) && this.ready) this.send({ type: "unsubscribe", id });
+        this.subscribers.delete(subscriber);
       },
     };
   }
 
   /** Volatile events (high-frequency snapshots) are dropped while offline instead of queued. */
   publish(channel: string, events: unknown[], volatile = false) {
-    for (let i = 0; i < events.length; i += MAX_EVENTS_PER_PUBLISH) {
-      const message = JSON.stringify({
-        type: "publish",
-        id: operationId(),
-        channel,
-        events: events.slice(i, i + MAX_EVENTS_PER_PUBLISH).map((event) => JSON.stringify(event)),
-        authorization: authorization(),
-      });
-      if (this.ready) this.ws?.send(message);
-      else if (!volatile && this.queue.length < MAX_QUEUED) this.queue.push(message);
+    if (this.closed) return;
+    if (!this.joined) {
+      if (!volatile && this.queue.length < MAX_QUEUED) this.queue.push({ channel, events });
+      return;
     }
+    this.send(channel, events);
   }
 
   close() {
     this.closed = true;
-    this.ready = false;
-    this.clearTimers();
+    this.joined = false;
+    if (this.retry) clearTimeout(this.retry);
+    this.retry = null;
     this.subscribers.clear();
     this.queue.length = 0;
+    this.pendingAcks.clear();
     const ws = this.ws;
     this.ws = null;
-    ws?.close();
+    if (ws) {
+      // Free the seat immediately; a plain disconnect keeps it for the
+      // server's reconnect grace, which is only wanted for network drops.
+      if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "room:leave" }));
+      ws.close();
+    }
   }
 
   private open() {
-    const ws = new WebSocket(REALTIME_URL, ["aws-appsync-event-ws", `header-${base64Url(authorization())}`]);
+    const code = this.identity?.code ?? "";
+    const ws = new WebSocket(`${REALTIME_WS_URL}/ws?code=${encodeURIComponent(code)}`);
     this.ws = ws;
-    ws.onopen = () => ws.send(JSON.stringify({ type: "connection_init" }));
+    ws.onopen = () => {
+      if (this.ws === ws) void this.claimSeat(ws);
+    };
     ws.onmessage = (message) => {
       if (this.ws !== ws) return;
-      let parsed: ServerMessage;
+      let frame: Record<string, unknown>;
       try {
-        parsed = JSON.parse(String(message.data)) as ServerMessage;
+        frame = JSON.parse(String(message.data)) as Record<string, unknown>;
       } catch {
         return;
       }
-      this.receive(parsed);
+      this.receive(frame);
     };
     ws.onclose = () => {
       if (this.ws === ws) this.reconnect();
@@ -119,76 +157,121 @@ export class EventsSocket {
     ws.onerror = () => ws.close();
   }
 
-  private receive(message: ServerMessage) {
-    this.keepAlive();
-    switch (message.type) {
-      case "connection_ack":
-        this.ready = true;
-        this.attempts = 0;
-        this.timeoutMs = message.connectionTimeoutMs ?? this.timeoutMs;
-        this.keepAlive();
-        for (const [id, subscriber] of this.subscribers) this.sendSubscribe(id, subscriber.channel);
-        for (const queued of this.queue.splice(0)) this.ws?.send(queued);
-        return;
-      case "subscribe_success":
-        this.settle(message.id, null);
-        return;
-      case "subscribe_error":
-        this.settle(message.id, new Error(`subscribe failed: ${JSON.stringify(message.errors)}`));
-        return;
-      case "data": {
-        const subscriber = message.id ? this.subscribers.get(message.id) : undefined;
-        if (!subscriber) return;
-        const events = Array.isArray(message.event) ? message.event : [message.event];
-        for (const event of events) {
-          try {
-            subscriber.onEvent(typeof event === "string" ? JSON.parse(event) : event);
-          } catch (error) {
-            console.error("[realtime] event handler failed", error);
-          }
+  private async claimSeat(ws: WebSocket) {
+    const identity = this.identity;
+    if (!identity || this.closed) return;
+    const ack = await this.request(ws, { type: "room:join", ...identity });
+    if (this.closed || this.ws !== ws) return;
+    if (!ack?.ok) {
+      // e.g. room-full: subscriptions still resolve so EventsNet.join()
+      // can surface the proper "full" failure instead of a timeout.
+      this.joinFailure = ack?.reason ?? "room-full";
+      this.joined = true;
+      for (const subscriber of this.subscribers) this.settle(subscriber, null);
+      this.queue.length = 0;
+      return;
+    }
+    this.joinFailure = null;
+    this.attempts = 0;
+    this.joined = true;
+    for (const subscriber of this.subscribers) this.settle(subscriber, null);
+    for (const queued of this.queue.splice(0)) this.send(queued.channel, queued.events);
+  }
+
+  /** Sends a frame and waits for its ack; null on timeout/close. */
+  private request(
+    ws: WebSocket,
+    frame: Record<string, unknown>,
+  ): Promise<{ ok?: boolean; reason?: string } | null> {
+    const reqId = requestId();
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.pendingAcks.delete(reqId);
+        resolve(null);
+      }, JOIN_ACK_TIMEOUT_MS);
+      this.pendingAcks.set(reqId, (ack) => {
+        clearTimeout(timer);
+        resolve(ack);
+      });
+      ws.send(JSON.stringify({ ...frame, reqId }));
+    });
+  }
+
+  private receive(frame: Record<string, unknown>) {
+    switch (frame.type) {
+      case "room:join:ack":
+      case "game:publish:ack": {
+        const settle = typeof frame.reqId === "string" ? this.pendingAcks.get(frame.reqId) : undefined;
+        if (settle) {
+          this.pendingAcks.delete(frame.reqId as string);
+          settle(frame as { ok?: boolean; reason?: string });
+          if (frame.type === "game:publish:ack" && !frame.ok)
+            console.warn("[realtime] game:publish rejected", frame.reason);
         }
         return;
       }
-      case "publish_error":
-      case "broadcast_error":
-        console.warn(`[realtime] ${message.type}`, message.errors);
+      case "game:message":
+        if ("message" in frame) this.deliver("game", frame.message);
+        return;
+      case "live:warden":
+        this.deliver("warden", frame.state);
+        return;
+      case "presence:ping":
+        this.deliver("presence", { from: frame.from, at: frame.at });
+        return;
+      case "room:reject":
+        this.joinFailure = typeof frame.reason === "string" ? frame.reason : "room-full";
+        return;
+      // presence:timeout / presence:left / room:members need no wiring:
+      // EventsNet already infers absence from ping silence (5 s timeout +
+      // 10 s grace), the same policy the server sweeps with.
     }
   }
 
-  private settle(id: string | undefined, error: Error | null) {
-    const subscriber = id ? this.subscribers.get(id) : undefined;
-    if (!subscriber?.settle) return;
+  private send(channel: string, events: unknown[]) {
+    const ws = this.ws;
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    const kind = kindOf(channel);
+    for (const event of events) {
+      if (kind === "warden") {
+        ws.send(JSON.stringify({ type: "live:warden", state: event }));
+      } else if (kind === "presence") {
+        const at = (event as { at?: number } | null)?.at ?? Date.now();
+        ws.send(JSON.stringify({ type: "presence:ping", at }));
+      } else {
+        const gameChannel = channel.endsWith("/cmd") ? "cmd" : "room";
+        ws.send(
+          JSON.stringify({ type: "game:publish", channel: gameChannel, message: event, reqId: requestId() }),
+        );
+      }
+    }
+  }
+
+  private deliver(kind: ChannelKind, payload: unknown) {
+    for (const subscriber of this.subscribers) {
+      if (subscriber.kind !== kind) continue;
+      try {
+        subscriber.onEvent(payload);
+      } catch (error) {
+        console.error("[realtime] event handler failed", error);
+      }
+    }
+  }
+
+  private settle(subscriber: Subscriber, error: Error | null) {
+    if (!subscriber.settle) return;
     if (error) subscriber.settle.reject(error);
     else subscriber.settle.resolve();
     subscriber.settle = null;
   }
 
-  private sendSubscribe(id: string, channel: string) {
-    this.send({ type: "subscribe", id, channel, authorization: authorization() });
-  }
-
-  private send(message: object) {
-    this.ws?.send(JSON.stringify(message));
-  }
-
-  /** AppSync sends `ka` every minute; a silent socket past the timeout is presumed dead. */
-  private keepAlive() {
-    if (this.watchdog) clearTimeout(this.watchdog);
-    this.watchdog = setTimeout(() => this.ws?.close(), this.timeoutMs);
-  }
-
   private reconnect() {
-    this.ready = false;
-    this.clearTimers();
+    this.joined = false;
+    this.ws = null;
     if (this.closed) return;
     const delay = Math.min(MAX_RETRY_MS, 500 * 2 ** this.attempts++) * (0.5 + Math.random() / 2);
-    this.retry = setTimeout(() => this.open(), delay);
-  }
-
-  private clearTimers() {
-    if (this.watchdog) clearTimeout(this.watchdog);
-    if (this.retry) clearTimeout(this.retry);
-    this.watchdog = null;
-    this.retry = null;
+    this.retry = setTimeout(() => {
+      if (!this.closed) this.open();
+    }, delay);
   }
 }

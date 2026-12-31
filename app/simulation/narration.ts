@@ -3,10 +3,11 @@
 /**
  * Narration playback.
  *
- * Every line is rendered ahead of time by `npm run voice` (Amazon Polly, Matthew neural)
- * and served from `public/voice`, so a drill makes no AWS calls and waits on no network
- * round trip to speak. Clips are fetched once, decoded into AudioBuffers and played on
- * the AudioContext the beeps already use.
+ * Scripted lines are rendered ahead of time and served from `public/voice`, so a drill
+ * makes no cloud calls and waits on no network round trip to speak. Clips are fetched
+ * once, decoded into AudioBuffers and played on the AudioContext the beeps already use.
+ * Situational lines (composed from live state) are spoken by the browser's own
+ * speechSynthesis, falling back to the matching pre-rendered clip, then to captions.
  *
  * `speakNarration` keeps its old contract — say this, call back when the voice stops —
  * because the briefing sequencer and the movement gate are both built on it. What changed
@@ -101,58 +102,66 @@ export function primeNarration(ids: readonly ClipId[]) {
 /* -- live narration ------------------------------------------------------- */
 
 /**
- * Situational lines are composed from the live drill state and spoken by Polly on demand,
- * so what the narrator says reflects where the evacuee actually is, how much air is left
- * and whether the route has failed. The pre-rendered script stays underneath as the
- * guaranteed-instant fallback: if the network is slow or the route is down, the generic
- * line still plays rather than nothing.
- *
- * Audio is cached by the composed sentence, so revisiting the same situation is free and
- * silent on the wire.
+ * Situational lines are composed from the live drill state and spoken by the
+ * browser's speechSynthesis on demand, so what the narrator says reflects where
+ * the evacuee actually is, how much air is left and whether the route has
+ * failed. The pre-rendered script stays underneath as the guaranteed fallback:
+ * if speechSynthesis is unavailable or errors, the generic clip still plays
+ * rather than nothing, and captions always show either way.
  */
 
-const liveAudio = new Map<string, AudioBuffer>();
-const liveRequests = new Map<string, Promise<AudioBuffer | null>>();
-
-function requestLive(context: DrillContext): Promise<AudioBuffer | null> {
-  const key = composeGuidance(context);
-  const cached = liveAudio.get(key);
-  if (cached) return Promise.resolve(cached);
-  const inFlight = liveRequests.get(key);
-  if (inFlight) return inFlight;
-
-  const request = (async () => {
-    const audioContext = getAudioContext();
-    if (!audioContext) return null;
-    try {
-      const response = await fetch("/api/narration", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify(context),
-      });
-      if (!response.ok) return null;
-      const buffer = await audioContext.decodeAudioData(await response.arrayBuffer());
-      liveAudio.set(key, buffer);
-      return buffer;
-    } catch {
-      return null;
-    } finally {
-      liveRequests.delete(key);
+/**
+ * Speaks one composed sentence with the browser voice. Resolves true only if
+ * speech actually ran to completion (or the safety timer fired); false means
+ * the caller should fall back to the pre-rendered clip / captions. Voices
+ * vary by device — that is the honest trade for dropping the cloud TTS call.
+ */
+function speakLive(text: string, stillCurrent: () => boolean): Promise<boolean> {
+  return new Promise((resolve) => {
+    if (!("speechSynthesis" in window) || typeof SpeechSynthesisUtterance === "undefined") {
+      resolve(false);
+      return;
     }
-  })();
-
-  liveRequests.set(key, request);
-  return request;
-}
-
-/** Warms a line the drill is about to need, so the voice starts the moment it is cued. */
-export function primeLive(context: DrillContext) {
-  if (typeof window === "undefined" || !readVoiceEnabled()) return;
-  void requestLive(context);
+    let settled = false;
+    const done = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      resolve(ok);
+    };
+    // Some browsers never fire onend (hidden tab, interrupted utterance);
+    // pace it like the silent path so the briefing gate cannot hang.
+    const estimate = Math.max(2200, (text.split(/\s+/).length / WORDS_PER_SECOND) * 1000 + 1500);
+    const timer = window.setTimeout(() => done(true), estimate);
+    try {
+      const utterance = new SpeechSynthesisUtterance(text);
+      utterance.rate = 1.02;
+      utterance.onend = () => done(true);
+      utterance.onerror = () => done(false);
+      window.speechSynthesis.cancel();
+      if (!stillCurrent()) return done(false);
+      window.speechSynthesis.speak(utterance);
+    } catch {
+      done(false);
+    }
+  });
 }
 
 /**
- * The line for a situation: live audio when it can be had, the matching pre-rendered clip
+ * Browser voices need no warming fetch; touching getVoices() nudges some
+ * browsers to load their voice list before the first situational line.
+ */
+export function primeLive(_context: DrillContext) {
+  if (typeof window === "undefined" || !readVoiceEnabled()) return;
+  try {
+    window.speechSynthesis?.getVoices();
+  } catch {
+    /* captions and clips still cover narration */
+  }
+}
+
+/**
+ * The line for a situation: browser speech for the exact state, the matching pre-rendered clip
  * when it cannot, and in both cases the same caption text.
  */
 export function situationCue(context: DrillContext): PlayableCue {
@@ -169,30 +178,14 @@ export type BriefingProvider = "bedrock" | "authored";
 export type BriefingResult = { lines: string[]; provider: BriefingProvider };
 
 /**
- * Keep Bedrock available for a future provider handoff, but use the authored script by
- * default. Only the authored lines have rendered audio, so a Bedrock briefing plays as
- * timed captions — fine before the drill starts, never used for in-game directions.
+ * The authored script is the briefing. Only the authored lines have rendered
+ * audio; the provider type is kept so callers do not change shape.
  */
 export const useBedrock = false;
-
-export async function loadBedrockBriefing(signal?: AbortSignal): Promise<BriefingResult> {
-  const fallback: BriefingResult = { lines: EVACUEE_BRIEFING, provider: "authored" };
-  if (!useBedrock) return fallback;
-  try {
-    const response = await fetch("/api/narration", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ role: "evacuee" }),
-      signal,
-    });
-    if (!response.ok) return fallback;
-    const body = (await response.json()) as { lines?: unknown; provider?: unknown };
-    return Array.isArray(body.lines) && body.lines.every((line) => typeof line === "string") && body.lines.length > 0
-      ? { lines: body.lines as string[], provider: body.provider === "bedrock" ? "bedrock" : "authored" }
-      : fallback;
-  } catch {
-    return fallback;
-  }
+export async function loadBedrockBriefing(_signal?: AbortSignal): Promise<BriefingResult> {
+  // Card-free build: no cloud narration endpoint. The authored briefing is
+  // the one with pre-rendered audio, so it is always what plays.
+  return { lines: EVACUEE_BRIEFING, provider: "authored" };
 }
 
 /* -- preference ---------------------------------------------------------- */
@@ -277,16 +270,20 @@ export function speakNarration(cue: PlayableCue, onEnd: () => void) {
     if (!current()) return;
     if (context.state !== "running") return silently();
 
-    // Live first: it is the line written for this exact situation. The rendered clip is the
-    // same guidance without the conditions, so falling back to it is a downgrade, not a break.
-    const live = cue.live ? await requestLive(cue.live) : null;
-    if (!current()) return;
+    // Live first: it is the line written for this exact situation, and it is
+    // what the caption already says. The rendered clip is the same guidance
+    // without the conditions, so falling back to it is a downgrade, not a break.
+    if (cue.live) {
+      const spoken = await speakLive(composeGuidance(cue.live), current);
+      if (!current()) return;
+      if (spoken) return finish();
+    }
 
-    const buffers = live
-      ? [live]
-      : ((await Promise.all(cue.ids.map(loadClip))).filter((buffer): buffer is AudioBuffer => buffer !== null));
+    const buffers = (await Promise.all(cue.ids.map(loadClip))).filter(
+      (buffer): buffer is AudioBuffer => buffer !== null,
+    );
     if (!current()) return;
-    if (!buffers.length || buffers.length !== (live ? 1 : cue.ids.length)) return silently();
+    if (!buffers.length || buffers.length !== cue.ids.length) return silently();
 
     // Schedule the whole cue on the audio clock in one pass: the gap between a "done" line
     // and its "next" instruction is then sample-accurate rather than a setTimeout.
@@ -307,4 +304,9 @@ export function stopNarration() {
   if (typeof window === "undefined") return;
   generation += 1;
   clearPlayback();
+  try {
+    window.speechSynthesis?.cancel();
+  } catch {
+    /* nothing speaking */
+  }
 }
