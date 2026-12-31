@@ -1,6 +1,6 @@
 # CampusEvac
 
-A two-player, real-time fire evacuation simulation that runs entirely in the browser — built on AWS (AppSync Events, DynamoDB, Polly, SES, CDK, Amplify).
+CampusEvac is my AWS hackathon project: a two-player, real-time fire evacuation simulation that runs entirely in the browser, built on AWS (AppSync Events, DynamoDB, Polly, SES, CDK, Amplify).
 Try it live: https://campusevac.vercel.app/
 
 > **Live deployment:** the public demo link above currently runs on Vercel + Cloudflare Workers (free tier) so anyone can play it anytime. The full AWS architecture below — CDK infrastructure in this repo — is the project's cloud architecture and can be redeployed on AWS. (`realtime-cloudflare/` is only that free demo's realtime server; the AWS AppSync design is the project's architecture.)
@@ -72,6 +72,17 @@ flowchart LR
         SES
     end
 ```
+
+### Security
+
+Checked against a standard web security checklist:
+
+* **Permission checks (IDOR):** the realtime server only lets a joined seat publish, caps a room at two seats, stamps the sender from the seat the connection claimed (client-sent sender fields are overwritten), rejects a join code that does not match the connected room, and blocks one connection from switching identity. There are no user accounts — the room code is the way in, so share it only with your partner.
+* **Secrets:** no secret keys in the frontend. The only public config is the realtime server URL. The optional report-email key lives in a server-side secret, never in client code.
+* **Server-side validation:** message types, channels, room codes and payload sizes are validated on the server, not just in the browser. The report endpoint validates its input on the server and answers `501` honestly when email is not configured.
+* **SQL injection:** all database queries use parameterized statements (`?` placeholders), never string-built SQL.
+* **Rate limiting:** join, publish and presence messages are rate-limited per connection, and the HTTP endpoints per IP. Normal play (including the 12 Hz position sync) is well inside the limits.
+* **Passwords:** not applicable — CampusEvac has no accounts or passwords to store.
 
 ### Impact
 
