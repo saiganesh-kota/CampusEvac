@@ -37,7 +37,7 @@ Narration for the warden is composed from the live drill state and spoken back w
 * Amazon DynamoDB for the event log and report queue
 * Amazon Polly for narration synthesis
 * Amazon SES v2 for emailed reports
-* AWS CDK for infrastructure, AWS Amplify Hosting for continuous deployment
+* AWS CDK for infrastructure, AWS Amplify Hosting for continuous deployment (AWS architecture; public demo on Vercel — see Live deployment note)
 
 ### AWS Architecture
 
