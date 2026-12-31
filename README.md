@@ -3,7 +3,7 @@
 A two-player, real-time fire evacuation simulation that runs entirely in the browser — built on AWS (AppSync Events, DynamoDB, Polly, SES, CDK, Amplify).
 Try it live: https://campusevac.vercel.app/
 
-> **Live deployment:** the public demo link above currently runs on Vercel + Cloudflare Workers (free tier) so anyone can play it anytime. The full AWS architecture below — CDK infrastructure in this repo — is the project's cloud architecture and can be redeployed on AWS.
+> **Live deployment:** the public demo link above currently runs on Vercel + Cloudflare Workers (free tier) so anyone can play it anytime. The full AWS architecture below — CDK infrastructure in this repo — is the project's cloud architecture and can be redeployed on AWS. (`realtime-cloudflare/` is only that free demo's realtime server; the AWS AppSync design is the project's architecture.)
 
 ### The problem
 
